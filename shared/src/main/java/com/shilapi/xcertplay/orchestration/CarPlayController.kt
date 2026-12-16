@@ -1,5 +1,6 @@
 package com.shilapi.xcertplay.orchestration
 
+import com.shilapi.xcertplay.airplay.CarPlayMediaButton
 import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothA2dp
@@ -276,6 +277,7 @@ class CarPlayController(
     private val callState = CarPlayCallState()
     private var reconnectPlaybackWasPlayingHint: Boolean? = null
     private var reconnectPlaybackHintAtMs = 0L
+    private val postCallSeek = PostCallSeek()
     private var resumeMediaAfterCall = false
     private var mediaCommandGeneration = 0
     private var resumeMediaScheduledGeneration: Int? = null
@@ -407,7 +409,7 @@ class CarPlayController(
                     debugLog("Call media: CarPlay session ended during phase=${pendingCall.phase}; " +
                         "retaining call state for reconnect")
                 } else {
-                    synchronized(callState) { lastCallEndedAtMs = 0L }
+                    synchronized(callState) { lastCallEndedAtMs = 0L; postCallSeek.reset() }
                 }
                 synchronized(playbackStatus) {
                     val wasPlaying = playbackStatus.playing
@@ -751,27 +753,70 @@ class CarPlayController(
 
     fun sendMediaButton(index: Int, userInitiated: Boolean = false): Boolean {
         if (closed) return false
-        if (userInitiated) synchronized(callState) {
-            mediaCommandGeneration++
-            // A manual media command supersedes any delayed automatic PLAY.
-            resumeMediaScheduledGeneration = null
-            if (callState.current() != null || resumeMediaAfterCall) {
-                resumeMediaAfterCall = when (index) {
-                    com.shilapi.xcertplay.airplay.CarPlayMediaButton.PAUSE -> false
-                    com.shilapi.xcertplay.airplay.CarPlayMediaButton.PLAY -> true
-                    com.shilapi.xcertplay.airplay.CarPlayMediaButton.PLAY_PAUSE ->
-                        !synchronized(playbackStatus) { playbackStatus.playing }
+        val session = activeSession ?: return false
+        var awaitingScheduledPlay = false
+        val recovery = if (userInitiated) synchronized(callState) {
+            val playing = synchronized(playbackStatus) { playbackStatus.playing }
+            val inCall = callState.current() != null
+            val seek = index == CarPlayMediaButton.NEXT || index == CarPlayMediaButton.PREVIOUS
+            val wake = nissanAndroid44Profile && !inCall &&
+                postCallSeek.command(index, playing, SystemClock.elapsedRealtime())
+            // A normal seek must not cancel the delayed PLAY while call audio is draining.
+            awaitingScheduledPlay = wake && resumeMediaAfterCall &&
+                resumeMediaScheduledGeneration == mediaCommandGeneration
+            if (!seek || (wake && !awaitingScheduledPlay) || inCall) {
+                mediaCommandGeneration++
+                resumeMediaScheduledGeneration = null
+                resumeMediaAfterCall = inCall && when (index) {
+                    CarPlayMediaButton.PAUSE -> false
+                    CarPlayMediaButton.PLAY_PAUSE -> !playing
                     else -> true
                 }
-                debugLog("Call media: user command updated resume intent=$resumeMediaAfterCall")
             }
-        }
-        val session = activeSession ?: return false
+            if (wake) mediaCommandGeneration else null
+        } else null
         return try {
-            touchExecutor.execute { session.sendMedia(index) }
+            touchExecutor.execute {
+                if (closed || activeSession !== session) return@execute
+                if (recovery == null) {
+                    session.sendMedia(index)
+                } else {
+                    synchronized(callState) {
+                        if (mediaCommandGeneration != recovery || callState.current() != null ||
+                            !postCallSeek.hasPending()) return@execute
+                    }
+                    debugLog("Call media: post-call seek waiting for playback index=$index")
+                    startupTimer.schedule({
+                        synchronized(callState) {
+                            if (mediaCommandGeneration == recovery && activeSession === session &&
+                                !closed && callState.current() == null) {
+                                postCallSeek.takePending()?.let { dispatchRecoveredSeek(it, "timeout") }
+                            }
+                        }
+                    }, if (awaitingScheduledPlay) POST_CALL_MEDIA_RESUME_DELAY_MS + 1_500L else 1_500L,
+                        TimeUnit.MILLISECONDS)
+                    if (!awaitingScheduledPlay) session.sendMedia(CarPlayMediaButton.PLAY)
+                }
+            }
             true
         } catch (_: Exception) {
             false
+        }
+    }
+
+    // Called under callState. Both the iAP2 confirmation and timeout consume the same key.
+    private fun dispatchRecoveredSeek(index: Int, reason: String) {
+        val session = activeSession ?: return
+        val generation = mediaCommandGeneration
+        runCatching {
+            touchExecutor.execute {
+                synchronized(callState) {
+                    if (closed || activeSession !== session || callState.current() != null ||
+                        generation != mediaCommandGeneration) return@execute
+                }
+                session.sendMedia(index)
+                debugLog("Call media: post-call seek sent index=$index reason=$reason")
+            }
         }
     }
 
@@ -784,6 +829,7 @@ class CarPlayController(
         firmwareHfpSession = null
         synchronized(callState) {
             callState.clear()
+            postCallSeek.reset()
             lastCallEndedAtMs = 0L
             resumeMediaAfterCall = false
             resumeMediaScheduledGeneration = null
@@ -868,8 +914,15 @@ class CarPlayController(
                 val previous = callState.current()
                 callState.accept(frame)?.let { status ->
                     val current = callState.current()
-                    if (previous != null && current == null) lastCallEndedAtMs = SystemClock.elapsedRealtime()
-                    else if (current != null) lastCallEndedAtMs = 0L
+                    if (nissanAndroid44Profile && previous == null && current != null) {
+                        mediaCommandGeneration++
+                        resumeMediaScheduledGeneration = null
+                        postCallSeek.begin(synchronized(playbackStatus) { playbackStatus.playing }, SystemClock.elapsedRealtime())
+                    }
+                    if (previous != null && current == null) {
+                        lastCallEndedAtMs = SystemClock.elapsedRealtime()
+                        postCallSeek.end(lastCallEndedAtMs)
+                    } else if (current != null) lastCallEndedAtMs = 0L
                     Pair(
                         Triple(status, current?.phase, callState.count()),
                         Triple(previous != current, previous == null && current != null, previous != null && current == null),
@@ -906,6 +959,10 @@ class CarPlayController(
             nowPlayingListener?.invoke(update)
             if (playingChanged) {
                 debugLog("iAP2 playback state playing=${update.playing} callActive=${currentCallSnapshot() != null}")
+                if (nissanAndroid44Profile) synchronized(callState) {
+                    postCallSeek.playbackChanged(update.playing, callState.current() != null, SystemClock.elapsedRealtime())
+                        ?.let { dispatchRecoveredSeek(it, "playing") }
+                }
                 playbackListener?.invoke(update.playing)
             }
             if (playingChanged && update.playing && nissanCarPlayAudioMode && currentCallSnapshot() != null) {
@@ -2586,6 +2643,13 @@ class CarPlayController(
             }
             val tracedCarkit = object : com.shilapi.xcertplay.transport.BlockingDuplexByteStream {
                 private val io = ConnectionIoDiagnostics(::connectionDiagnostic)
+                private fun reportFailure(operation: ConnectionIoDiagnostics.Operation, failure: Exception) {
+                    if (closed) return
+                    val classes = generateSequence<Throwable>(failure) { it.cause }.take(4)
+                        .joinToString("/") { diagnosticFailureClass(it) }
+                    connectionDiagnostic("wired carkit io failure operation=$operation causeClasses=$classes")
+                }
+
                 override fun send(data: ByteArray) {
                     val started = System.nanoTime()
                     var result = ConnectionIoDiagnostics.Result.FAILED
@@ -2597,6 +2661,9 @@ class CarPlayController(
                         }
                         debugLog("wired link TX completed bytes=${data.size}")
                         result = ConnectionIoDiagnostics.Result.COMPLETED
+                    } catch (failure: Exception) {
+                        reportFailure(ConnectionIoDiagnostics.Operation.WRITE, failure)
+                        throw failure
                     } finally {
                         io.record(ConnectionIoDiagnostics.Operation.WRITE, result, elapsedMillis(started))
                     }
@@ -2613,6 +2680,9 @@ class CarPlayController(
                             }
                             if (bytes != null) debugLog("wired link RX ${wireSummary(bytes)}")
                         }
+                    } catch (failure: Exception) {
+                        reportFailure(ConnectionIoDiagnostics.Operation.READ, failure)
+                        throw failure
                     } finally {
                         io.record(ConnectionIoDiagnostics.Operation.READ, result, elapsedMillis(started))
                     }
@@ -2714,7 +2784,10 @@ class CarPlayController(
                 },
             )
             if (!closed) {
-                connectionDiagnostic("wired-loss signal=iap2-terminal terminal=${result.terminal} stage=${result.stage}")
+                val usbDevicePresent = runCatching { iphoneHost.discover().any { it.deviceName == device.deviceName } }
+                    .getOrNull()
+                connectionDiagnostic("wired-loss signal=iap2-terminal terminal=${result.terminal} " +
+                    "stage=${result.stage} usbDevicePresent=${usbDevicePresent ?: "unknown"}")
                 sampleMemoryAsync("wired-iap2-terminal")
             }
             debugLog("wired control ended terminal=${result.terminal} stage=${result.stage} " +

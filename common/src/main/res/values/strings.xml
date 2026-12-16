@@ -390,6 +390,7 @@
     <string name="use_a_usb_data_cable_and_unlock_your_iphone_allow_trust_an">Use a USB data cable and unlock your iPhone.\nAllow Trust and CarPlay if your iPhone asks.</string>
     <string name="use_your_last_connection_type_and_selected_iphone">Use your last connection type and selected iPhone.</string>
     <string name="vpn_consent_was_denied">VPN consent was denied</string>
+    <string name="waiting_for_head_unit_vpn">Waiting for the head unit’s local VPN…</string>
     <string name="vpn_unavailable_retry">The local VPN could not be started. Try again; if the problem persists, restart the head unit.</string>
     <string name="waiting_for_iphone_over_usb">Waiting for iPhone over USB</string>
     <string name="waiting_for_mfi_coprocessor">Waiting for MFi coprocessor</string>

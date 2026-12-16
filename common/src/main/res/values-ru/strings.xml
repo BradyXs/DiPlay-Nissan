@@ -343,6 +343,7 @@
     <string name="use_a_usb_data_cable_and_unlock_your_iphone_allow_trust_an">Используйте кабель данных USB и разблокируйте iPhone.\nРазрешите доверие и CarPlay, если iPhone попросит.</string>
     <string name="use_your_last_connection_type_and_selected_iphone">Использовать последний способ подключения и выбранный iPhone.</string>
     <string name="vpn_consent_was_denied">Согласие на VPN отклонено</string>
+    <string name="waiting_for_head_unit_vpn">Ожидание готовности локального VPN головного устройства…</string>
     <string name="vpn_unavailable_retry">Не удалось запустить локальный VPN. Повторите попытку; если проблема сохраняется, перезапустите головное устройство.</string>
     <string name="waiting_for_iphone_over_usb">Ожидание iPhone по USB</string>
     <string name="waiting_for_mfi_coprocessor">Ожидание сопроцессора MFi</string>

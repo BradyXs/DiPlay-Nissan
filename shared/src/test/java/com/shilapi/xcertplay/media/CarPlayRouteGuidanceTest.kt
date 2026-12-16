@@ -37,6 +37,45 @@ class CarPlayRouteGuidanceTest {
     }
 
     @Test
+    fun changingCursorShapeKeepsTheManeuverSelectedByThePhone() {
+        val guidance = CarPlayRouteGuidance()
+        fun maneuver(index: Int, type: Int, road: String) = Iap2Messages.buildRaw(0x5202) {
+            u16(1, index)
+            u8(3, type)
+            string(4, road)
+        }
+        fun update(cursor: ByteArray, meters: Long) = Iap2Messages.buildRaw(0x5201) {
+            u8(1, 1)
+            u32(10, meters)
+            bytes(13, cursor)
+        }
+        guidance.accept(maneuver(0, 1, "茯苓路"))
+        guidance.accept(maneuver(5, 50, "莲坪路"))
+        guidance.accept(update(byteArrayOf(0, 5), 27))
+        assertEquals(5, guidance.snapshot().nextManeuver?.index)
+
+        guidance.accept(maneuver(6, 50, "莲坪路"))
+        val selected = guidance.accept(update(byteArrayOf(0, 6, -1, -1), 22))!!
+        assertEquals(6, selected.nextManeuverIndex)
+        assertEquals("莲坪路", selected.nextManeuver?.afterRoadName)
+        assertEquals(50, selected.nextManeuver?.type)
+        assertEquals(22L, selected.distanceToNextManeuverMeters)
+
+        val waiting = guidance.accept(update(byteArrayOf(0, 7, -1, -1), 53))!!
+        assertEquals(7, waiting.nextManeuverIndex)
+        assertNull(waiting.nextManeuver)
+        val next = guidance.accept(maneuver(7, 2, "莲坪路"))!!
+        assertEquals(2, next.nextManeuver?.type)
+        assertEquals(53L, next.distanceToNextManeuverMeters)
+
+        val cleared = guidance.accept(Iap2Messages.buildRaw(0x5201) {
+            bytes(13, byteArrayOf(-1, -1))
+        })!!
+        assertNull(cleared.nextManeuver)
+        assertNull(cleared.distanceToNextManeuverMeters)
+    }
+
+    @Test
     fun malformedIncrementalUpdateDoesNotPartiallyChangeRetainedRoute() {
         val guidance = CarPlayRouteGuidance()
         guidance.accept(Iap2Messages.buildRaw(0x5201) {

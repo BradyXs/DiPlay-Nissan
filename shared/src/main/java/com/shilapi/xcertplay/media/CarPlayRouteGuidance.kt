@@ -38,6 +38,7 @@ class CarPlayRouteGuidance {
     private var remainingTimeSeconds: Long? = null
     private var distanceToNextManeuverMeters: Long? = null
     private var nextManeuverIndex: Int? = null
+    private var hasManeuverCursor = false
     private var sourceName: String? = null
     private val maneuvers = LinkedHashMap<Int, CarPlayRouteManeuver>()
     private var laneIndex: Int? = null
@@ -53,8 +54,8 @@ class CarPlayRouteGuidance {
         distanceToNextManeuverMeters = distanceToNextManeuverMeters,
         nextManeuverIndex = nextManeuverIndex,
         sourceName = sourceName,
-        nextManeuver = nextManeuverIndex?.let(maneuvers::get)
-            ?: maneuvers.values.minByOrNullCompat { it.index },
+        // A valid cursor can arrive before its maneuver. Wait for the matching update.
+        nextManeuver = nextManeuverIndex?.let(maneuvers::get),
         laneDescription = if (active && laneShowing) laneIndex?.let(laneDescriptions::get) else null,
     )
 
@@ -86,6 +87,7 @@ class CarPlayRouteGuidance {
         remainingTimeSeconds = null
         distanceToNextManeuverMeters = null
         nextManeuverIndex = null
+        hasManeuverCursor = false
         sourceName = null
         maneuvers.clear()
         laneIndex = null
@@ -117,25 +119,24 @@ class CarPlayRouteGuidance {
         destinationName?.let { destination = it.trim().ifEmpty { null } }
         remainingDistance?.let { remainingDistanceMeters = it }
         remainingTime?.let { remainingTimeSeconds = it }
-        nextDistance?.let { distanceToNextManeuverMeters = it }
         source?.let { sourceName = it.trim().ifEmpty { null } }
         activeLaneIndex?.let { laneIndex = it }
         laneVisible?.let { laneShowing = it != 0 }
 
-        // Captured iAP2 frames use 0x000d as a next-maneuver cursor: one u16 at route edges,
-        // or (current, next) u16 values during normal guidance. Ignore unrecognized lengths.
-        cursor?.let { bytes ->
-            nextManeuverIndex = when (bytes.size) {
-                2 -> readU16(bytes, 0)
-                4 -> readU16(bytes, 2)
-                else -> nextManeuverIndex
-            }
+        // Captured route updates carry [index] or [index, 0xffff]. The first entry
+        // selects the maneuver for nextDistance; the trailing sentinel is not a maneuver.
+        if (cursor != null && (cursor.size == 2 || cursor.size == 4)) {
+            val index = readU16(cursor, 0).takeUnless { it == NO_MANEUVER }
+            if (nextManeuverIndex != index) distanceToNextManeuverMeters = null
+            nextManeuverIndex = index
+            hasManeuverCursor = true
         }
+        nextDistance?.let { distanceToNextManeuverMeters = it }
     }
 
     private fun acceptManeuver(body: Iap2BodyReader) {
         val index = body.optionalU16(MANEUVER_INDEX) ?: return
-        if (index !in 0..512) return
+        if (index == NO_MANEUVER) return
         val maneuver = CarPlayRouteManeuver(
             index = index,
             description = body.optionalString(MANEUVER_DESCRIPTION)?.trim()?.ifEmpty { null },
@@ -146,7 +147,7 @@ class CarPlayRouteGuidance {
         if (index == 0 && maneuvers.isNotEmpty() && maneuvers[0] != maneuver) maneuvers.clear()
         maneuvers[index] = maneuver
         while (maneuvers.size > MAX_MANEUVER_COUNT) maneuvers.remove(maneuvers.keys.first())
-        if (nextManeuverIndex == null) nextManeuverIndex = 0
+        if (!hasManeuverCursor && index == 0) nextManeuverIndex = 0
         active = true
     }
 
@@ -160,19 +161,6 @@ class CarPlayRouteGuidance {
 
     private fun readU16(bytes: ByteArray, offset: Int): Int =
         ((bytes[offset].toInt() and 0xff) shl 8) or (bytes[offset + 1].toInt() and 0xff)
-
-    private fun <T, R : Comparable<R>> Iterable<T>.minByOrNullCompat(selector: (T) -> R): T? {
-        var best: T? = null
-        var bestValue: R? = null
-        for (item in this) {
-            val value = selector(item)
-            if (bestValue == null || value < bestValue) {
-                best = item
-                bestValue = value
-            }
-        }
-        return best
-    }
 
     companion object {
         const val ROUTE_GUIDANCE_UPDATE = 0x5201
@@ -197,6 +185,7 @@ class CarPlayRouteGuidance {
         private const val AFTER_ROAD_NAME = 4
         private const val DISTANCE_BETWEEN_MANEUVER = 5
         private const val INACTIVE_ROUTE_STATE = 0
+        private const val NO_MANEUVER = 0xffff
         private const val MAX_MANEUVER_COUNT = 128
     }
 }

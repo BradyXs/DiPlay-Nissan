@@ -343,6 +343,7 @@
     <string name="use_a_usb_data_cable_and_unlock_your_iphone_allow_trust_an">استخدم كابل بيانات USB وافتح قفل iPhone.\nاسمح بالثقة وCarPlay إن طلب iPhone ذلك.</string>
     <string name="use_your_last_connection_type_and_selected_iphone">استخدم نوع اتصالك الأخير وiPhone المحدد.</string>
     <string name="vpn_consent_was_denied">رُفضت موافقة VPN</string>
+    <string name="waiting_for_head_unit_vpn">في انتظار جاهزية اتصال VPN المحلي في جهاز السيارة…</string>
     <string name="vpn_unavailable_retry">تعذر بدء اتصال VPN المحلي. حاول مجددًا، وإذا استمرت المشكلة فأعد تشغيل جهاز السيارة.</string>
     <string name="waiting_for_iphone_over_usb">بانتظار iPhone عبر USB</string>
     <string name="waiting_for_mfi_coprocessor">بانتظار معالج MFi المساعد</string>

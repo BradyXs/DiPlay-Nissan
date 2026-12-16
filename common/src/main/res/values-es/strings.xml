@@ -343,6 +343,7 @@
     <string name="use_a_usb_data_cable_and_unlock_your_iphone_allow_trust_an">Usa un cable de datos USB y desbloquea tu iPhone.\nPermite «Confiar» y CarPlay si tu iPhone lo pide.</string>
     <string name="use_your_last_connection_type_and_selected_iphone">Usa tu último tipo de conexión y el iPhone seleccionado.</string>
     <string name="vpn_consent_was_denied">Se denegó el consentimiento de VPN</string>
+    <string name="waiting_for_head_unit_vpn">Esperando a que la VPN local del vehículo esté lista…</string>
     <string name="vpn_unavailable_retry">No se pudo iniciar la VPN local. Vuelve a intentarlo; si el problema continúa, reinicia la unidad del vehículo.</string>
     <string name="waiting_for_iphone_over_usb">Esperando iPhone por USB</string>
     <string name="waiting_for_mfi_coprocessor">Esperando al coprocesador MFi</string>

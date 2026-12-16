@@ -354,6 +354,7 @@
     <string name="use_a_usb_data_cable_and_unlock_your_iphone_allow_trust_an">請使用 USB 傳輸線並解鎖 iPhone。\niPhone 出現提示時，允許「信任」並使用 CarPlay。</string>
     <string name="use_your_last_connection_type_and_selected_iphone">使用上次的連線方式和已選擇的 iPhone。</string>
     <string name="vpn_consent_was_denied">VPN 授權遭拒</string>
+    <string name="waiting_for_head_unit_vpn">正在等待車機本機 VPN 就緒…</string>
     <string name="vpn_unavailable_retry">無法啟動本機 VPN，請重試；如果問題持續，請重新啟動車機。</string>
     <string name="waiting_for_iphone_over_usb">正在等待透過 USB 連線的 iPhone</string>
     <string name="waiting_for_mfi_coprocessor">正在等待 MFi 協同處理器</string>

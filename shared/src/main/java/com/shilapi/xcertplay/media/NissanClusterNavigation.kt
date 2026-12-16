@@ -45,53 +45,42 @@ object NissanClusterNavigationFormatter {
         val title = when {
             action != null && distance.isNotEmpty() -> {
                 val suffix = " $distance"
-                truncate(action, MAX_CHARS - suffix.codePointCount(0, suffix.length), MAX_BYTES - utf8Length(suffix)) + suffix
+                truncate(action, MAX_BYTES - utf8Length(suffix)) + suffix
             }
             action != null -> action
             distance.isNotEmpty() -> "前方 $distance"
             else -> "导航中"
         }
-        val afterRoad = maneuver?.afterRoadName?.let(::normalizeWhitespace)?.ifEmpty { null }
-        val roadInInstruction = afterRoad?.let(::roadNameWithoutInstruction)?.takeIf { it.isNotEmpty() }
-            ?.let { description.contains(it, ignoreCase = true) } == true
-        val afterRoadDetail = afterRoad?.takeUnless { roadInInstruction }?.let { value ->
-            if (hasInstructionPrefix(value)) value else "进入$value"
+        val afterRoad = maneuver?.afterRoadName?.let(::normalizeWhitespace)
+            ?.let(::roadNameWithoutInstruction)?.takeIf { it.isNotBlank() }
+        val lane = route.laneDescription?.let(::normalizeWhitespace)?.takeIf { it.isNotEmpty() }
+        val metrics = listOfNotNull(
+            route.remainingDistanceMeters?.let(::distance)?.takeIf(String::isNotEmpty)?.let { "剩$it" },
+            route.remainingTimeSeconds?.let(::duration)?.takeIf(String::isNotEmpty),
+            vehicleSpeedKmh?.let { "${it}km/h" },
+        )
+        // Keep numbers with their units even when a long lane description uses most of the row.
+        val detail = buildString {
+            lane?.let { append(truncate(it)) }
+            for (metric in metrics) {
+                if (utf8Length(toString()) + (if (isEmpty()) 0 else 1) + utf8Length(metric) > MAX_BYTES) continue
+                if (isNotEmpty()) append(' ')
+                append(metric)
+            }
         }
-        // The cluster's second media-text field is the only place for route context. Prefer
-        // remaining distance/time when iAP2 provides them; afterRoadName often repeats the
-        // maneuver instruction (e.g. "进入X"), which otherwise makes both rows say the same thing.
-        val laneDetail = route.laneDescription?.let(::normalizeWhitespace)?.takeIf { it.isNotBlank() }
-        val summary = routeSummary(route, vehicleSpeedKmh)
-        val fallbackDetail = afterRoadDetail
-            ?: route.currentRoad?.let(::normalizeWhitespace)?.takeIf { it.isNotBlank() }?.let { "沿$it" }
+        if (detail.isNotEmpty()) {
+            // Keep the turn and its distance at the front when the cluster ellipsizes a long road.
+            val road = afterRoad?.takeUnless { title.contains(it, ignoreCase = true) }
+            val headline = if (road != null) "$title $road" else title
+            return Lines(truncate(headline), truncate(detail))
+        }
+        val fallback = afterRoad?.takeUnless { title.contains(it, ignoreCase = true) }?.let { "进入$it" }
+            ?: route.currentRoad?.let(::normalizeWhitespace)?.takeIf { it.isNotEmpty() }?.let { "沿$it" }
             ?: "导航中"
-        val detail = if (vehicleSpeedKmh != null) {
-            summary ?: laneDetail ?: fallbackDetail
-        } else {
-            laneDetail ?: summary ?: fallbackDetail
-        }
-        return Lines(truncate(title, MAX_CHARS, MAX_BYTES), truncate(detail, MAX_CHARS, MAX_BYTES))
+        return Lines(truncate(title), truncate(fallback))
     }
 
     private fun normalizeWhitespace(value: String): String = value.trim().replace(WHITESPACE, " ")
-
-    private fun routeSummary(route: CarPlayRouteSnapshot, vehicleSpeedKmh: Int?): String? {
-        val remainingDistance = route.remainingDistanceMeters?.let(::distance)?.takeIf { it.isNotEmpty() }
-        val remainingTime = route.remainingTimeSeconds?.let(::duration)?.takeIf { it.isNotEmpty() }
-        if (vehicleSpeedKmh != null) {
-            return when {
-                remainingDistance != null -> "${vehicleSpeedKmh}km/h 剩$remainingDistance"
-                remainingTime != null -> "${vehicleSpeedKmh}km/h 预计$remainingTime"
-                else -> "车速${vehicleSpeedKmh}km/h"
-            }
-        }
-        return when {
-            remainingDistance != null && remainingTime != null -> "剩余$remainingDistance · $remainingTime"
-            remainingDistance != null -> "剩余$remainingDistance"
-            remainingTime != null -> "预计$remainingTime"
-            else -> null
-        }
-    }
 
     private fun duration(seconds: Long): String {
         if (seconds <= 0L) return ""
@@ -102,9 +91,6 @@ object NissanClusterNavigationFormatter {
         val remainder = minutes % 60L
         return if (remainder == 0L) "${hours}小时" else "${hours}小时${remainder}分"
     }
-
-    private fun hasInstructionPrefix(value: String): Boolean =
-        INSTRUCTION_PREFIXES.any { value.startsWith(it) }
 
     private fun roadNameWithoutInstruction(value: String): String =
         INSTRUCTION_PREFIXES.firstOrNull { value.startsWith(it) }
@@ -144,20 +130,18 @@ object NissanClusterNavigationFormatter {
         }
     }
 
-    private fun truncate(value: String, maxChars: Int, maxBytes: Int): String {
-        if (maxChars <= 0 || maxBytes <= 0) return ""
+    private fun truncate(value: String, maxBytes: Int = MAX_BYTES): String {
+        if (maxBytes <= 0) return ""
         val out = StringBuilder()
         var offset = 0
-        var count = 0
         var bytes = 0
-        while (offset < value.length && count < maxChars) {
+        while (offset < value.length) {
             val point = value.codePointAt(offset)
             val part = String(Character.toChars(point))
             val size = utf8Length(part)
             if (bytes + size > maxBytes) break
             out.append(part)
             offset += Character.charCount(point)
-            count++
             bytes += size
         }
         return out.toString()
@@ -166,6 +150,5 @@ object NissanClusterNavigationFormatter {
     private fun utf8Length(value: String) = value.toByteArray(Charsets.UTF_8).size
     private val WHITESPACE = Regex("\\s+")
     private val INSTRUCTION_PREFIXES = listOf("进入", "驶入", "继续沿", "沿", "去往", "前往")
-    private const val MAX_CHARS = 14
     private const val MAX_BYTES = 57
 }

@@ -70,6 +70,29 @@ class CarPlayHostSettingsTest {
         controllers.close()
     }
 
+    @Test fun returnButtonCancelsPendingConnectionBeforeOpeningHome() {
+        val controller = attachController()
+        CarPlayBackgroundSession.store(controller, mock(AndroidMediaSink::class.java), 1920, 990, activity,
+            CarPlaySessionDisplay(1920, 990, Surface.ROTATION_0, false, false, 1920, 990)) { }
+        assertTrue(CarPlayBackgroundSession.hasSession())
+        val waitingPanel = field("connectionPanel") as ViewGroup
+        val matchingViews = ArrayList<View>()
+        waitingPanel.findViewsWithText(matchingViews, activity.getString(R.string.back_to_diplay),
+            View.FIND_VIEWS_WITH_TEXT)
+        matchingViews.filterIsInstance<Button>().single().performClick()
+
+        assertFalse(CarPlayBackgroundSession.hasSession())
+        assertTrue((field("shuttingDown") as AtomicBoolean).get())
+        assertNull(shadowOf(activity).nextStartedActivity)
+        (field("teardownExecutor") as PausedExecutorService).runAll()
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+
+        val home = shadowOf(activity).nextStartedActivity
+        assertEquals(DiPlayActivity::class.java.name, home.component!!.className)
+        assertEquals("home", home.getStringExtra("page"))
+        assertTrue(activity.isFinishing)
+    }
+
     @Test fun configuredFingerCountsOpenTheFullSettingsWithoutRestarting() {
         val controller = attachController()
         for (fingers in 2..4) {
@@ -77,7 +100,9 @@ class CarPlayHostSettingsTest {
             invoke("loadPersistedSettings")
             gesture(fingers)
             val intent = shadowOf(activity).nextStartedActivity
-            assertEquals(DiPlayActivity::class.java.name, intent.component!!.className)
+            val expected = if (com.shilapi.xcertplay.host.BuildConfig.NISSAN_ANDROID_44_PROFILE)
+                CarPlaySettingsActivity::class.java else DiPlayActivity::class.java
+            assertEquals(expected.name, intent.component!!.className)
             assertEquals("settings", intent.getStringExtra("page"))
             assertTrue(intent.getBooleanExtra(SETTINGS_FROM_CARPLAY_EXTRA, false))
             assertSame(controller, field("controller"))
@@ -314,6 +339,58 @@ class CarPlayHostSettingsTest {
         assertFalse(field("awaitingVpnConsent") as Boolean)
         assertFalse(field("startupRetryStopped") as Boolean)
         assertEquals(1, field("restartGeneration"))
+    }
+
+    @Test fun wiredRetryCanPrepareVpnBeforeASessionOwnsTheHost() {
+        CarPlayBackgroundSession.clear()
+        setField("wirelessEnabled", false)
+        vpnConsentResult(false)
+        org.robolectric.shadows.ShadowVpnService.setPrepareResult(null)
+        (field("startupRetryButton") as View).performClick()
+        assertTrue(field("vpnReady") as Boolean)
+        assertFalse(field("startupRetryStopped") as Boolean)
+    }
+
+    @Test fun coldUsbRecheckContinuesWhenTheSystemRecognizesAnExistingVpnGrant() {
+        CarPlayBackgroundSession.clear()
+        setField("wirelessEnabled", false)
+        val device = mock(UsbDevice::class.java)
+        `when`(device.vendorId).thenReturn(0x05ac)
+        activity.intent = Intent(UsbManager.ACTION_USB_DEVICE_ATTACHED).putExtra(UsbManager.EXTRA_DEVICE, device)
+        vpnConsentResult(false)
+        assertNotNull(field("coldUsbVpnDeadline"))
+        org.robolectric.shadows.ShadowVpnService.setPrepareResult(Intent("test.VPN_CONSENT"))
+        val retry = field("retryColdUsbVpn") as Runnable
+        retry.run()
+        assertFalse(field("vpnReady") as Boolean)
+        assertNull(shadowOf(activity).nextStartedActivityForResult)
+        org.robolectric.shadows.ShadowVpnService.setPrepareResult(null)
+        retry.run()
+        assertTrue(field("vpnReady") as Boolean)
+        assertFalse(field("startupRetryStopped") as Boolean)
+    }
+
+    @Test fun coldUsbVpnWaitSpansTheObservedBootDelayAndThenOffersRetry() {
+        CarPlayBackgroundSession.clear()
+        setField("wirelessEnabled", false)
+        val device = mock(UsbDevice::class.java)
+        `when`(device.vendorId).thenReturn(0x05ac)
+        activity.intent = Intent(UsbManager.ACTION_USB_DEVICE_ATTACHED).putExtra(UsbManager.EXTRA_DEVICE, device)
+
+        invoke("showVpnUnavailable")
+        val deadline = field("coldUsbVpnDeadline") as Long
+        val button = field("startupRetryButton") as View
+        val status = field("stageStatusView") as android.widget.TextView
+        assertEquals(View.GONE, button.visibility)
+        assertEquals(activity.getString(R.string.waiting_for_head_unit_vpn), status.text)
+        assertTrue(deadline - android.os.SystemClock.elapsedRealtime() > 25_000L)
+        invoke("showVpnUnavailable")
+        assertEquals(deadline, field("coldUsbVpnDeadline"))
+
+        setField("coldUsbVpnDeadline", android.os.SystemClock.elapsedRealtime())
+        invoke("showVpnUnavailable")
+        assertEquals(View.VISIBLE, button.visibility)
+        assertEquals(activity.getString(R.string.vpn_unavailable_retry), status.text)
     }
 
     @Test fun deniedVpnConsentWaitsForExplicitRetry() {

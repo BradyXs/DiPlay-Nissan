@@ -46,14 +46,6 @@ import kotlin.math.roundToInt
  * HID presses ([CarPlayMediaButton]).
  */
 internal object CarPlayMediaKeys {
-    private data class ClusterMetadataSummary(
-        val mode: Int,
-        val title: String?,
-        val detail: String?,
-        val artist: String?,
-        val lanePresent: Boolean = false,
-    )
-
     private const val TAG = "DiPlay-MediaKeys"
     private const val ACTIONS = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
         PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_SKIP_TO_PREVIOUS
@@ -86,12 +78,10 @@ internal object CarPlayMediaKeys {
     private var reconnectPlaybackHintAtMs = 0L
     private val routeGuidance = CarPlayRouteGuidance()
     private val clusterRouteDisplay = NissanClusterRouteDisplay()
-    private var lastClusterMetadataSummary: ClusterMetadataSummary? = null
     private var clusterRouteEnd: Runnable? = null
     private var clusterVehicleSpeedSource: NissanClusterVehicleSpeedSource? = null
     private var clusterVehicleSpeedMonitoring = false
     private var clusterVehicleSpeedKmh: Int? = null
-    private var navigationSequence = 0L
     private var elapsedUpdatedAt = 0L
     private var artwork: Bitmap? = null
     private val artworkCache = LinkedHashMap<Int, Bitmap?>()
@@ -221,25 +211,7 @@ internal object CarPlayMediaKeys {
         mainHandler.post {
             synchronized(this) {
                 if (controller !== expected) return@synchronized
-                val sequence = ++navigationSequence
-                val routeLog = detailedNavigationLog()
-                if (routeLog != null) {
-                    NavigationDiagnostics.received(sequence, frame) { AsyncDiagnosticLog.append(routeLog, it) }
-                }
                 val update = routeGuidance.accept(frame) ?: return@synchronized
-                diagnostic("Navigation metadata state seq=$sequence active=${update.active} " +
-                    "sourceKnown=${!update.sourceName.isNullOrBlank()} " +
-                    "roadKnown=${!update.currentRoad.isNullOrBlank()} " +
-                    "destinationKnown=${!update.destination.isNullOrBlank()} " +
-                    "remainingDistanceMeters=${update.remainingDistanceMeters ?: "unknown"} " +
-                    "remainingTimeSeconds=${update.remainingTimeSeconds ?: "unknown"} " +
-                    "nextDistanceMeters=${update.distanceToNextManeuverMeters ?: "unknown"} " +
-                    "nextManeuverIndex=${update.nextManeuverIndex ?: "none"} " +
-                    "maneuverType=${update.nextManeuver?.type ?: "none"} " +
-                    "maneuverSegmentMeters=${update.nextManeuver?.distanceMeters ?: "unknown"} " +
-                    "maneuverTextKnown=${!update.nextManeuver?.description.isNullOrBlank()} " +
-                    "afterRoadKnown=${!update.nextManeuver?.afterRoadName.isNullOrBlank()} " +
-                    "laneKnown=${!update.laneDescription.isNullOrBlank()}")
                 val now = SystemClock.elapsedRealtime()
                 clusterRouteDisplay.update(update, now)
                 clusterRouteEnd?.let(mainHandler::removeCallbacks)
@@ -290,25 +262,7 @@ internal object CarPlayMediaKeys {
                 clusterVehicleSpeedKmh == speedKmh
             ) return
             clusterVehicleSpeedKmh = speedKmh
-            diagnostic("Cluster vehicle speed ${speedKmh?.let { "kmh=$it" } ?: "unavailable"}")
             publishNissanDashboardLocked(clusterRouteDisplay.current(SystemClock.elapsedRealtime()))
-        }
-    }
-
-    private fun detailedNavigationLog(): SessionLogFile? = diagnosticLog?.takeIf {
-        appContext?.let(AirPlayPersistence::loadDetailedDiagnosticsEnabled) == true
-    }
-
-    private fun navigationResultLogger(title: String, detail: String): ((Int) -> Unit)? {
-        val target = detailedNavigationLog() ?: return null
-        val context = appContext ?: return null
-        val sequence = navigationSequence
-        return { result ->
-            if (AirPlayPersistence.loadDetailedDiagnosticsEnabled(context)) {
-                val prefix = "NAV_CLUSTER seq=$sequence result=$result"
-                AsyncDiagnosticLog.append(target, "$prefix title=${NavigationDiagnostics.quote(title)}")
-                AsyncDiagnosticLog.append(target, "$prefix detail=${NavigationDiagnostics.quote(detail)}")
-            }
         }
     }
 
@@ -317,21 +271,6 @@ internal object CarPlayMediaKeys {
         if (route.active) {
             val speedKmh = clusterVehicleSpeedKmh
             val lines = NissanClusterNavigationFormatter.format(route, speedKmh)
-            val lanePresent = !route.laneDescription.isNullOrBlank()
-            val summary = ClusterMetadataSummary(
-                mode = NissanClusterMetadataPublisher.MODE_NAVIGATION,
-                title = lines.title,
-                detail = lines.detail,
-                artist = null,
-                lanePresent = lanePresent,
-            )
-            if (lastClusterMetadataSummary != summary) {
-                lastClusterMetadataSummary = summary
-                diagnostic("Navigation metadata display mode=navigation titleChars=${lines.title.length} " +
-                    "detailChars=${lines.detail.length} maneuverPresent=${route.nextManeuver != null} " +
-                    "maneuverType=${route.nextManeuver?.type ?: "none"} " +
-                    "vehicleSpeedKmh=${speedKmh ?: "unavailable"} lanePresent=$lanePresent detailField=artist")
-            }
             NissanClusterMetadataPublisher.publish(
                 mode = NissanClusterMetadataPublisher.MODE_NAVIGATION,
                 title = lines.title,
@@ -339,23 +278,10 @@ internal object CarPlayMediaKeys {
                 // Route it through artist (MCU field 8) for the next display-field check.
                 album = "",
                 artist = lines.detail,
-                onResult = navigationResultLogger(lines.title, lines.detail),
             )
         } else {
             val title = nowPlaying.title
             val secondLine = nowPlaying.artist?.takeIf { it.isNotBlank() } ?: nowPlaying.album
-            val summary = ClusterMetadataSummary(
-                mode = NissanClusterMetadataPublisher.MODE_MEDIA,
-                title = title,
-                detail = secondLine,
-                artist = nowPlaying.artist,
-            )
-            if (lastClusterMetadataSummary != summary) {
-                lastClusterMetadataSummary = summary
-                diagnostic("Navigation metadata display mode=media trackTitlePresent=${!title.isNullOrBlank()} " +
-                    "artistPresent=${!nowPlaying.artist.isNullOrBlank()} " +
-                    "albumPresent=${!nowPlaying.album.isNullOrBlank()}")
-            }
             NissanClusterMetadataPublisher.publish(
                 mode = NissanClusterMetadataPublisher.MODE_MEDIA,
                 title = title,
@@ -510,7 +436,6 @@ internal object CarPlayMediaKeys {
         clusterRouteEnd?.let(mainHandler::removeCallbacks)
         clusterRouteEnd = null
         clusterRouteDisplay.clear()
-        lastClusterMetadataSummary = null
         focusOwner = null
         artworkOwner = null
         artworkQueue.clear()

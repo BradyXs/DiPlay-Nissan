@@ -273,7 +273,6 @@ class CarPlayHostActivity : ComponentActivity() {
     private var statusScrollView: ScrollView? = null
     private var stageStatusView: TextView? = null
     private var stageDiagnosticView: TextView? = null
-    private var stageStartedAtMillis = 0L
     private var stageWatchdogGeneration = 0
     private var safeAreaEditor: View? = null
     private var safeAreaEditorView: SafeAreaEditorView? = null
@@ -343,6 +342,22 @@ class CarPlayHostActivity : ComponentActivity() {
     private var manualHotspotSecurity = ManualHotspotSecurity.OPEN
     private var awaitingVpnConsent = false
     private var vpnRecoveryPending = false
+    private var coldUsbVpnDeadline: Long? = null
+    private var recheckExistingVpnGrantOnly = false
+    private val retryColdUsbVpn = Runnable {
+        if (!wirelessEnabled && controller == null && !vpnReady && !awaitingVpnConsent &&
+            !isFinishing && !isDestroyed && !shuttingDown.get() &&
+            !CarPlayBackgroundSession.hasSession()) {
+            if (!recheckExistingVpnGrantOnly) {
+                requestVpnConsent()
+            } else if (runCatching { CarPlayVpnService.prepare(this) == null }.getOrDefault(false)) {
+                appendLog("USB startup: existing VPN grant became available")
+                completeVpnPreparation()
+            } else {
+                scheduleColdUsbVpnCheck(existingGrantOnly = true)
+            }
+        }
+    }
     private var vpnAutomaticRecoveries = 0
     private var awaitingWirelessPermissions = false
     private var awaitingLocationPermission = false
@@ -575,7 +590,7 @@ class CarPlayHostActivity : ComponentActivity() {
                     when {
                         safeAreaEditorActive -> closeSafeAreaEditor()
                         CarPlayBackgroundSession.active -> returnToHeadUnitHome()
-                        else -> showDiPlayHome()
+                        else -> cancelConnectionAndShowDiPlay()
                     }
                 }
             },
@@ -704,12 +719,14 @@ class CarPlayHostActivity : ComponentActivity() {
 
     private fun onVpnConsentResult(granted: Boolean) {
         awaitingVpnConsent = false
+        mainHandler.removeCallbacks(retryColdUsbVpn)
         if (!granted) {
             vpnReady = false
             vpnRecoveryPending = false
             startupRetryStopped = true
             startupRetryButton?.visibility = View.VISIBLE
-            setStatus(getString(R.string.vpn_consent_was_denied))
+            showVpnStatus(R.string.vpn_consent_was_denied)
+            scheduleColdUsbVpnCheck(existingGrantOnly = true)
             return
         }
         val prepared = try {
@@ -723,6 +740,7 @@ class CarPlayHostActivity : ComponentActivity() {
 
     private fun requestVpnConsent() {
         if (awaitingVpnConsent) return
+        mainHandler.removeCallbacks(retryColdUsbVpn)
         val consent = try {
             CarPlayVpnService.prepare(this)
         } catch (e: Exception) {
@@ -737,6 +755,8 @@ class CarPlayHostActivity : ComponentActivity() {
         } else {
             vpnReady = false
             awaitingVpnConsent = true
+            startupRetryButton?.visibility = View.GONE
+            showVpnStatus(R.string.allow_the_connection_permission_to_continue)
             appendLog("VPN preparation state=consent-required")
             try {
                 vpnConsent.launch(consent)
@@ -755,11 +775,14 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     private fun completeVpnPreparation() {
+        mainHandler.removeCallbacks(retryColdUsbVpn)
+        coldUsbVpnDeadline = null
         val restart = vpnRecoveryPending && controller != null
         vpnRecoveryPending = false
         vpnReady = true
         startupRetryStopped = false
         startupRetryButton?.visibility = View.GONE
+        if (!restart && controller == null) setConnectionStage(getString(R.string.getting_carplay_ready))
         if (restart) restartCarPlay(getString(R.string.connecting_to_your_iphone)) else maybeStartCarPlay()
     }
 
@@ -767,8 +790,32 @@ class CarPlayHostActivity : ComponentActivity() {
         vpnReady = false
         vpnRecoveryPending = false
         startupRetryStopped = true
-        startupRetryButton?.visibility = View.VISIBLE
-        setStatus(getString(R.string.vpn_unavailable_retry))
+        if (scheduleColdUsbVpnCheck(existingGrantOnly = false)) {
+            showVpnStatus(R.string.waiting_for_head_unit_vpn)
+        } else {
+            startupRetryButton?.visibility = View.VISIBLE
+            showVpnStatus(R.string.vpn_unavailable_retry)
+        }
+    }
+
+    private fun scheduleColdUsbVpnCheck(existingGrantOnly: Boolean): Boolean {
+        // With an iPhone already plugged in, Android can launch the host before VPN is usable.
+        if (controller != null || wirelessEnabled || !isIphoneUsbAttachment(intent) ||
+            isFinishing || isDestroyed || shuttingDown.get() || CarPlayBackgroundSession.hasSession()
+        ) return false
+        val now = SystemClock.elapsedRealtime()
+        val deadline = coldUsbVpnDeadline ?: (now + USB_STARTUP_VPN_WAIT_MILLIS).also { coldUsbVpnDeadline = it }
+        val remainingMs = deadline - now
+        if (remainingMs <= 0L) {
+            appendLog("USB startup: VPN readiness deadline reached existingGrantOnly=$existingGrantOnly")
+            return false
+        }
+        val delayMs = minOf(USB_STARTUP_VPN_RECHECK_MILLIS, remainingMs)
+        recheckExistingVpnGrantOnly = existingGrantOnly
+        appendLog("USB startup: VPN recheck delayMs=$delayMs remainingMs=$remainingMs existingGrantOnly=$existingGrantOnly")
+        mainHandler.removeCallbacks(retryColdUsbVpn)
+        mainHandler.postDelayed(retryColdUsbVpn, delayMs)
+        return true
     }
 
     private fun recoverVpnPreparation() {
@@ -1123,6 +1170,8 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        stageWatchdogGeneration++
+        mainHandler.removeCallbacks(retryColdUsbVpn)
         uiPageProbe?.cancel("activity-destroyed")
         uiPageProbe = null
         clearFirstFrameRecoveryWatchdog()
@@ -1310,7 +1359,7 @@ class CarPlayHostActivity : ComponentActivity() {
             isAllCaps = false
             styleWaitingButton(this, false)
             visibility = View.GONE
-            setOnClickListener { showDiPlayHome("wireless-recovery") }
+            setOnClickListener { cancelConnectionAndShowDiPlay("wireless-recovery") }
             wifiRecoveryButton = this
         }
         panel.addView(recovery, LinearLayout.LayoutParams(dp(240), dp(48)).apply { topMargin = dp(16) })
@@ -1320,11 +1369,12 @@ class CarPlayHostActivity : ComponentActivity() {
             styleWaitingButton(this, false)
             visibility = View.GONE
             setOnClickListener {
-                if (!CarPlayBackgroundSession.isOwner(this@CarPlayHostActivity) ||
+                if ((CarPlayBackgroundSession.hasSession() && !CarPlayBackgroundSession.isOwner(this@CarPlayHostActivity)) ||
                     shuttingDown.get() || handshakeResetInProgress) return@setOnClickListener
                 startupRetryBudget.manualRetry()
                 reconnectAttempts = 0
                 if (!wirelessEnabled && !vpnReady) {
+                    coldUsbVpnDeadline = null
                     vpnAutomaticRecoveries = 0
                     vpnRecoveryPending = controller != null
                     requestVpnConsent()
@@ -1341,7 +1391,7 @@ class CarPlayHostActivity : ComponentActivity() {
             text = getString(R.string.back_to_diplay)
             isAllCaps = false
             styleWaitingButton(this, true)
-            setOnClickListener { showDiPlayHome() }
+            setOnClickListener { cancelConnectionAndShowDiPlay() }
         }
         panel.addView(back, LinearLayout.LayoutParams(dp(200), dp(48)).apply {
             gravity = Gravity.CENTER_HORIZONTAL
@@ -2604,7 +2654,7 @@ class CarPlayHostActivity : ComponentActivity() {
                     "result=${if (failure == null) "ready" else "failed"} thread=background",
             )
             mainHandler.post {
-                if (isFinishing || isDestroyed) return@post
+                if (isFinishing || isDestroyed || shuttingDown.get()) return@post
                 if (failure != null) {
                     Log.e(TAG, "CarPlay authentication could not be loaded", failure)
                     appendLog("CarPlay authentication could not be loaded")
@@ -2742,6 +2792,27 @@ class CarPlayHostActivity : ComponentActivity() {
                     // latest accepted size, and wait for any pending resize to settle first.
                     maybeStartCarPlay()
                 }
+            }
+        }
+    }
+
+    private fun cancelConnectionAndShowDiPlay(page: String = "home") {
+        if (shuttingDown.get() || isFinishing || isDestroyed) return
+        val transport = if (wirelessEnabled) "wireless" else "wired"
+        val message = "UI_NAV action=cancel-connection page=$page transport=$transport"
+        UiPageDiagnostics.log(message)
+        appendLog(message)
+        stageWatchdogGeneration++
+        stageDiagnosticView?.visibility = View.GONE
+        stageStatusView?.setText(R.string.back_to_diplay)
+        startupRetryButton?.visibility = View.GONE
+        wifiRecoveryButton?.visibility = View.GONE
+        mainHandler.removeCallbacks(retryColdUsbVpn)
+        // Going straight home would restore this pending session and re-open the waiting page.
+        shutdown(terminateProcess = false, reason = "User left connection screen") {
+            if (!isFinishing && !isDestroyed) {
+                showDiPlayHome(page)
+                finish()
             }
         }
     }
@@ -3131,22 +3202,33 @@ class CarPlayHostActivity : ComponentActivity() {
         }, VIDEO_COMPATIBILITY_STABLE_MILLIS)
     }
 
-    private fun setStatus(message: String) {
-        runOnUiThread {
-            setConnectionStage(message)
-            appendLog(message)
-        }
+    private fun showVpnStatus(messageId: Int) {
+        val message = getString(messageId)
+        stageWatchdogGeneration++
+        latestStage = message
+        stageStatusView?.text = message
+        stageDiagnosticView?.visibility = View.GONE
+        updateDebugOverlays()
+        appendLog(message)
     }
 
     private fun setConnectionStage(message: String) {
         latestStage = message
         stageStatusView?.text = friendlyStage(message)
         stageDiagnosticView?.visibility = View.GONE
-        stageStartedAtMillis = System.currentTimeMillis()
+        val stageStartedAtMillis = SystemClock.elapsedRealtime()
         val generation = ++stageWatchdogGeneration
+        var waitLogged = false
         fun tick() {
-            if (generation != stageWatchdogGeneration || shuttingDown.get()) return
-            val elapsed = ((System.currentTimeMillis() - stageStartedAtMillis) / 1000L).coerceAtLeast(0L)
+            if (generation != stageWatchdogGeneration || isDestroyed || shuttingDown.get()) return
+            val elapsed = ((SystemClock.elapsedRealtime() - stageStartedAtMillis) / 1000L).coerceAtLeast(0L)
+            if (elapsed >= 20L && !waitLogged && controller == null && !wirelessEnabled) {
+                waitLogged = true
+                appendLog("USB startup waiting mfiReady=$authenticationBootstrapReady vpnReady=$vpnReady " +
+                    "vpnConsentPending=$awaitingVpnConsent microphoneResolved=$microphonePermissionResolved " +
+                    "locationReady=${!locationReportingEnabled || locationPermissionAvailable} " +
+                    "displayReady=${activeDisplaySize != null} resizePending=${pendingDisplaySize != null}")
+            }
             if (elapsed >= 20L) {
                 stageDiagnosticView?.visibility = View.VISIBLE
                 stageDiagnosticView?.text = "当前阶段已等待 ${elapsed} 秒 · 若持续不变，请拍摄此界面"
@@ -3407,6 +3489,8 @@ class CarPlayHostActivity : ComponentActivity() {
         const val DISPLAY_CHANGE_DEBOUNCE_MILLIS = 500L
         const val CONFIGURATION_POLL_INTERVAL_MILLIS = 2_000L
         const val RECONNECT_DELAY_MILLIS = 2_000L
+        private const val USB_STARTUP_VPN_WAIT_MILLIS = 40_000L
+        private const val USB_STARTUP_VPN_RECHECK_MILLIS = 3_000L
         const val IAP_TUNNEL_RECONNECT_DELAY_MILLIS = 15_000L
         const val CONTROLLER_CLOSE_TIMEOUT_MILLIS = 4_000L
         const val FIRST_FRAME_RECOVERY_TIMEOUT_MILLIS = 8_000L
